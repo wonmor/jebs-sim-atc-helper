@@ -5,6 +5,7 @@ import datetime
 import difflib
 import os
 import queue
+import re
 import signal
 import threading
 import time
@@ -37,18 +38,41 @@ Squawk range:
 Other notes:
 """
 CSS = b"""
+/* Material 3 dark colours */
 .root, .root * { font-family: "Google Sans", "Google Sans Text", "Product Sans", sans-serif; }
-.root { background: rgba(14,17,22,0.86); border-radius: 14px; }
-.root label, .root textview, .root textview text { color: #e8ecf1; background: transparent; }
-.root .dim { color: #9aa5b1; font-size: 11px; }
-.root .say { color: #ffffff; font-size: 19px; font-weight: 600; }
-.root .alt { color: #b9c6d3; font-size: 13px; }
-.root .warn { color: #ffb74d; font-size: 13px; font-weight: 600; }
-.root .on { color: #7ee2a8; font-size: 11px; }
-.root button { background: rgba(255,255,255,0.10); color: #e8ecf1; border: none; box-shadow: none;
-  text-shadow: none; padding: 3px 10px; border-radius: 7px; }
-.root button:hover { background: rgba(255,255,255,0.22); }
-.root entry { background: rgba(255,255,255,0.08); color: #fff; border: none; border-radius: 7px; }
+.root { background: rgba(19,19,20,0.94); border-radius: 28px; }
+.root label, .root textview, .root textview text { color: #e3e3e3; background: transparent; }
+.root .title { font-size: 16px; font-weight: 500; }
+.root .dim { color: #c4c7c5; font-size: 12px; }
+.root .on { color: #a8c7fa; font-size: 12px; }
+.root .tiny { color: #8e918f; font-size: 11px; }
+.root .card { background: #1e1f20; border-radius: 24px; padding: 16px 18px; }
+.root .say { color: #ffffff; font-size: 22px; font-weight: 500; }
+.root .alt { color: #c4c7c5; font-size: 13px; }
+.root .warn { color: #fdd663; font-size: 13px; background: rgba(253,214,99,0.12);
+  border-radius: 14px; padding: 8px 12px; }
+.root .strip { background: #1e1f20; border-radius: 16px; padding: 9px 16px; }
+.root .call { color: #a8c7fa; font-size: 13px; font-weight: 700; }
+.root button { background: #333537; border: none; box-shadow: none; text-shadow: none;
+  padding: 7px 18px; border-radius: 99px; min-height: 20px; transition: 150ms; }
+.root button label { color: #e3e3e3; font-size: 13px; font-weight: 500; }
+.root button:hover { background: #444648; }
+.root button.primary { background: #a8c7fa; }
+.root button.primary label { color: #062e6f; }
+.root button.primary:hover { background: #bdd5fb; }
+.root button.flat { background: transparent; padding: 7px 10px; }
+.root button.flat:hover { background: rgba(227,227,227,0.10); }
+.root button.tile { background: #282a2c; border-radius: 20px; padding: 10px 14px; }
+.root button.tile:hover { background: #333537; }
+.root button.tile image { color: #c4c7c5; }
+.root button.tile .state { color: #c4c7c5; font-size: 11px; font-weight: 400; }
+.root button.tile.active { background: #a8c7fa; }
+.root button.tile.active:hover { background: #bdd5fb; }
+.root button.tile.active label, .root button.tile.active image,
+.root button.tile.active .state { color: #062e6f; }
+.root entry { background: #282a2c; color: #e3e3e3; border: 2px solid transparent;
+  box-shadow: none; border-radius: 99px; padding: 6px 18px; font-size: 13px; }
+.root entry:focus { border-color: #a8c7fa; }
 """
 
 
@@ -95,9 +119,46 @@ class App(Gtk.Window):
         w.get_style_context().add_class(css)
         return w
 
-    def button(self, text, tip, fn):
+    @staticmethod
+    def column(spacing, css=None):
+        c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+        if css:
+            c.get_style_context().add_class(css)
+        return c
+
+    @staticmethod
+    def row(*widgets, grow=None):
+        r = Gtk.Box(spacing=7)
+        for w in widgets:
+            w.set_valign(Gtk.Align.CENTER)
+            r.pack_start(w, w is grow, w is grow, 0)
+        return r
+
+    @staticmethod
+    def set_active(button, on):
+        ctx = button.get_style_context()
+        (ctx.add_class if on else ctx.remove_class)("active")
+        button.state.set_text("On" if on else "Off")
+
+    def button(self, text, tip, fn, css=None):
         b = Gtk.Button(label=text, tooltip_text=tip, can_focus=False)
+        if css:
+            b.get_style_context().add_class(css)
         b.connect("clicked", lambda *_: fn())
+        return b
+
+    def tile(self, icon, name, tip, fn):
+        """A Quick Settings style switch: icon, name, and On or Off."""
+        b = self.button(None, tip, fn, "tile")
+        words = self.column(0)
+        title = self.label("name", wrap=False)
+        title.set_text(name)
+        b.state = self.label("state", wrap=False)
+        words.pack_start(title, False, False, 0)
+        words.pack_start(b.state, False, False, 0)
+        line = self.row(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.LARGE_TOOLBAR), words)
+        line.set_spacing(10)
+        b.add(line)
         return b
 
     def build(self):
@@ -118,75 +179,93 @@ class App(Gtk.Window):
         drag = Gtk.EventBox(visible_window=False)
         drag.connect("button-press-event", self.on_drag)
         self.add(drag)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
-        box.get_style_context().add_class("root")
-        drag.add(box)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, margin=12)
-        box.pack_start(inner, True, True, 0)
+        root = self.column(0, "root")
+        drag.add(root)
+        inner = self.column(12)
+        inner.set_property("margin", 18)
+        root.pack_start(inner, True, True, 0)
 
-        top = Gtk.Box(spacing=6)
+        # Header: what it is doing, and the main switch
+        names = self.column(1)
+        title = self.label("title", wrap=False)
+        title.set_text("Jeb's Sim ATC Helper")
         self.status = self.label("dim", wrap=False)
         self.status.set_ellipsize(Pango.EllipsizeMode.END)
-        self.status.set_text("Simulation only. Not for exams or real ATC.")
-        top.pack_start(self.status, True, True, 0)
+        self.status.set_text("Paused")
+        names.pack_start(title, False, False, 0)
+        names.pack_start(self.status, False, False, 0)
         self.listen_btn = self.button("Listen", "Start or stop listening", self.toggle_listen)
-        top.pack_start(self.listen_btn, False, False, 0)
-        self.screen_btn = self.button("", "Send a picture of the Aurora window with each call",
-                                      self.toggle_screen)
-        self.label_screen()
-        top.pack_start(self.screen_btn, False, False, 0)
-        top.pack_start(self.button("Brief", "Runway, QNH, taxi routes and so on", self.edit_brief),
-                       False, False, 0)
-        top.pack_start(self.button("×", "Quit", self.quit), False, False, 0)
-        inner.pack_start(top, False, False, 0)
+        brief = self.button("Brief", "Your runway, QNH, taxi routes and so on", self.edit_brief)
+        close = self.button("\u2715", "Quit", self.quit, "flat")
+        inner.pack_start(self.row(names, self.listen_btn, brief, close, grow=names),
+                         False, False, 0)
 
+        # The suggestion
+        card = self.column(7, "card")
         self.heard = self.label("dim")
         self.say = self.label("say")
         self.alt = self.label("alt")
         self.warn = self.label("warn")
         for w in (self.heard, self.say, self.alt, self.warn):
-            inner.pack_start(w, False, False, 0)
-        self.say.set_text("Waiting for a call…")
+            card.pack_start(w, False, False, 0)
+        self.set_say("Waiting for a call\u2026")
+        self.said_btn = self.button("I said this", "Log it, so readbacks can be checked",
+                                    self.mark_said, "primary")
+        self.copy_btn = self.button("Copy", "Copy the suggestion", self.copy)
+        self.actions = self.row(self.said_btn, self.copy_btn)
+        card.pack_start(self.actions, False, False, 2)
+        inner.pack_start(card, False, False, 0)
 
-        row = Gtk.Box(spacing=6)
-        row.pack_start(self.button("I said this", "Log it, so readbacks can be checked",
-                                   self.mark_said), False, False, 0)
-        row.pack_start(self.button("Copy", "Copy the suggestion", self.copy), False, False, 0)
-        self.entry = Gtk.Entry(placeholder_text="Type a call, or: said …, note …")
+        # One strip per callsign
+        self.notes = self.column(5)
+        inner.pack_start(self.notes, False, False, 0)
+
+        self.entry = Gtk.Entry(placeholder_text="Type a call, or: said \u2026, note \u2026")
         self.entry.connect("activate", self.on_entry)
         self.entry.connect("button-press-event", self.start_typing)
         self.entry.connect("focus-out-event", self.stop_typing)
-        row.pack_start(self.entry, True, True, 0)
-        inner.pack_start(row, False, False, 0)
+        inner.pack_start(self.entry, False, False, 0)
 
-        row = Gtk.Box(spacing=6)
-        self.mic_btn = self.button("", "Also transcribe your own voice from the microphone",
-                                   self.toggle_mic)
+        # Switches: blue means on
+        self.mic_btn = self.tile("audio-input-microphone-symbolic", "My voice",
+                                 "Also transcribe your own voice from the microphone",
+                                 self.toggle_mic)
+        self.screen_btn = self.tile("video-display-symbolic", "Screen",
+                                    "Send a picture of the Aurora window with each call",
+                                    self.toggle_screen)
+        self.transcript_btn = self.tile("view-list-symbolic", "Transcript",
+                                        "Show or hide the full dialogue", self.toggle_transcript)
         self.label_mic()
-        row.pack_start(self.mic_btn, False, False, 0)
-        row.pack_start(self.button("Transcript", "Show or hide the full dialogue",
-                                   self.toggle_transcript), False, False, 0)
-        row.pack_start(self.button("Open folder", "Saved transcripts and notes",
-                                   self.open_folder), False, False, 0)
-        inner.pack_start(row, False, False, 0)
+        self.label_screen()
+        self.set_active(self.transcript_btn, False)
+        tiles = Gtk.Box(spacing=8, homogeneous=True)
+        for t in (self.mic_btn, self.screen_btn, self.transcript_btn):
+            tiles.pack_start(t, True, True, 0)
+        inner.pack_start(tiles, False, False, 0)
 
         self.dialogue = Gtk.TextView(editable=False, cursor_visible=False, can_focus=False,
-                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR, pixels_below_lines=5)
         buf = self.dialogue.get_buffer()
-        buf.create_tag("time", foreground="#7d8894")
+        buf.create_tag("time", foreground="#7d8894", scale=0.85)
         buf.create_tag("PILOT", foreground="#8cc8ff", weight=600)
         buf.create_tag("YOU", foreground="#7ee2a8", weight=600)
         self.end = buf.create_mark(None, buf.get_end_iter(), False)
-        self.panel = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.panel.set_min_content_height(200)
-        self.panel.add(self.dialogue)
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroll.set_min_content_height(170)
+        self.scroll.add(self.dialogue)
+        self.panel = self.column(0, "card")
+        self.panel.pack_start(self.scroll, True, True, 0)
+        folder = self.button("Open folder", "Saved transcripts and notes", self.open_folder)
+        self.panel.pack_start(self.row(folder), False, False, 0)
         inner.pack_start(self.panel, True, True, 0)
 
-        self.notes = self.label("alt")
-        inner.pack_start(self.notes, False, False, 0)
+        foot = self.label("tiny", wrap=False)
+        foot.set_text("Simulation only. Not for exams or real ATC.")
+        inner.pack_start(foot, False, False, 0)
+
         self.connect("destroy", lambda *_: self.quit())
         self.show_all()
-        for w in (self.heard, self.alt, self.warn, self.notes, self.panel):
+        for w in (self.heard, self.alt, self.warn, self.notes, self.panel, self.actions):
             w.hide()
         area = Gdk.Display.get_default().get_monitor(0).get_workarea()
         self.move(area.x + area.width - 500, area.y + 20)
@@ -199,6 +278,12 @@ class App(Gtk.Window):
     def put(self, widget, text):
         widget.set_text(text)
         widget.set_visible(bool(text))
+        self.fit()
+
+    def set_say(self, text):
+        """Show the suggestion, with [blanks] picked out in amber."""
+        safe = GLib.markup_escape_text(text)
+        self.say.set_markup(re.sub(r"(\[[^\]]+\])", r'<span foreground="#ffc46b">\1</span>', safe))
         self.fit()
 
     def fit(self):
@@ -224,7 +309,7 @@ class App(Gtk.Window):
 
     # ---- dialogue ----
     def label_mic(self):
-        self.mic_btn.set_label("My voice: on" if MIC.exists() else "My voice: off")
+        self.set_active(self.mic_btn, MIC.exists())
 
     def toggle_mic(self):
         if MIC.exists():
@@ -247,6 +332,7 @@ class App(Gtk.Window):
 
     def toggle_transcript(self):
         self.panel.set_visible(not self.panel.get_visible())
+        self.set_active(self.transcript_btn, self.panel.get_visible())
         self.fit()
 
     def open_folder(self):
@@ -263,7 +349,7 @@ class App(Gtk.Window):
 
     # ---- screen ----
     def label_screen(self):
-        self.screen_btn.set_label("Screen: on" if SCREEN.exists() else "Screen: off")
+        self.set_active(self.screen_btn, SCREEN.exists())
 
     def toggle_screen(self):
         if SCREEN.exists():
@@ -299,7 +385,7 @@ class App(Gtk.Window):
 
     def on_voice(self, active):
         if self.listener and self.recognizer:
-            self.set_status("● Receiving…" if active else "Listening", live=True)
+            self.set_status("● Receiving a call…" if active else "● Listening", live=True)
 
     # ---- background work ----
     def worker(self):
@@ -334,20 +420,22 @@ class App(Gtk.Window):
     def show_heard(self, text):
         self.put(self.heard, "Heard: " + text)
         self.current = ""
-        self.say.set_text("…")
+        self.set_say("…")
+        self.actions.hide()
         self.put(self.alt, "")
         self.put(self.warn, "")
         self.add_line("PILOT", text)
 
     def show_partial(self, r):
         if r["SAY"]:
-            self.say.set_text("No reply needed" if r["SAY"][0] == "-" else r["SAY"][0])
+            self.set_say("No reply needed" if r["SAY"][0] == "-" else r["SAY"][0])
 
     def show_done(self, r):
         self.show_partial(r)
         self.current = r["SAY"][0] if r["SAY"] and r["SAY"][0] != "-" else ""
+        self.actions.set_visible(bool(self.current))
         if not r["SAY"]:
-            self.say.set_text("No suggestion")
+            self.set_say("No suggestion")
         self.put(self.alt, "\n".join("or: " + a for a in r["ALT"]))
         warn = list(r["WARN"])
         if has_blanks(self.current):
@@ -366,8 +454,18 @@ class App(Gtk.Window):
             call, body = "Note", note.strip()
         self.strips.pop(call, None)
         self.strips[call] = body
-        recent = list(self.strips.items())[-6:]
-        self.put(self.notes, "\n".join(f"{c}: {b}" for c, b in reversed(recent)))
+        for old in self.notes.get_children():
+            old.destroy()
+        for name, info in reversed(list(self.strips.items())[-4:]):
+            strip = self.column(1, "strip")
+            for css, text in (("call", name), ("alt", info)):
+                w = self.label(css)
+                w.set_text(text)
+                strip.pack_start(w, False, False, 0)
+            self.notes.pack_start(strip, False, False, 0)
+            strip.show_all()
+        self.notes.show()
+        self.fit()
         self.log("NOTE", f"{call} | {body}")
 
     # ---- actions ----

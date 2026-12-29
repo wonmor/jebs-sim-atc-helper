@@ -22,7 +22,7 @@ The software turns other people's speech into text. Laws and network rules on re
 
 ## No affiliation
 
-This is an independent project. It is not affiliated with, endorsed by or sponsored by IVAO, Anthropic, OpenAI, or any airline, airport or aviation authority. "IVAO" and "Aurora" are used only to describe what the software works with. "Claude" and "Claude Code" are names used by Anthropic. All trademarks belong to their owners. No IVAO software, sector files or data are included here.
+This is an independent project. It is not affiliated with, endorsed by or sponsored by IVAO, Anthropic, OpenAI, Google, or any airline, airport or aviation authority. "IVAO" and "Aurora" are used only to describe what the software works with. "Claude" and "Claude Code" are names used by Anthropic. All trademarks belong to their owners. No IVAO software, sector files or data are included here.
 
 ## Other services
 

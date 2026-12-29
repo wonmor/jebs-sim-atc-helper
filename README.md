@@ -11,10 +11,10 @@ This is part of **Orchestr Aerospace**'s research into using AI to reduce contro
 - **Hears pilots.** Turns the sound your speakers play into text, on your own computer.
 - **Suggests a reply.** Shows ICAO phraseology in large text, sometimes with an alternative.
 - **Does not guess.** It is told to use `[runway]`-style blanks for anything it does not know. This helps, but is not a guarantee.
-- **Writes down the whole dialogue (optional).** With **My voice: on**, it also transcribes you from your microphone. Click **Transcript** to see both sides with times in UTC.
+- **Writes down the whole dialogue (optional).** With **My voice** on, it also transcribes you from your microphone. Click **Transcript** to see both sides with times in UTC.
 - **Checks readbacks.** It compares the pilot's readback with what you said.
-- **Keeps notes.** One short strip per callsign. Notes and transcripts are saved as text files; **Open folder** shows them.
-- **Sees Aurora (optional).** With **Screen: on**, it sends a picture of the Aurora window only, never your whole desktop.
+- **Keeps notes.** One short strip per callsign. Notes and transcripts are saved as text files; **Open folder**, under **Transcript**, shows them.
+- **Sees Aurora (optional).** With **Screen** on, it sends a picture of the Aurora window only, never your whole desktop.
 
 It never transmits, presses keys or controls Aurora. The overlay is an ordinary window, and it is not hidden from screen sharing or recording.
 
