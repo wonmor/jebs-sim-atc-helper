@@ -46,7 +46,7 @@ CSS = b"""
 .root .dim { color: #c4c7c5; font-size: 12px; }
 .root .on { color: #a8c7fa; font-size: 12px; }
 .root .tiny { color: #8e918f; font-size: 11px; }
-.root .card { background: #1e1f20; border-radius: 24px; padding: 16px 18px; }
+.root .card { background: #1e1f20; border-radius: 24px; padding: 13px 18px; }
 .root .say { color: #ffffff; font-size: 22px; font-weight: 500; }
 .root .alt { color: #c4c7c5; font-size: 13px; }
 .root .warn { color: #fdd663; font-size: 13px; background: rgba(253,214,99,0.12);
@@ -181,7 +181,7 @@ class App(Gtk.Window):
         self.add(drag)
         root = self.column(0, "root")
         drag.add(root)
-        inner = self.column(12)
+        inner = self.column(10)
         inner.set_property("margin", 18)
         root.pack_start(inner, True, True, 0)
 
@@ -251,7 +251,7 @@ class App(Gtk.Window):
         buf.create_tag("YOU", foreground="#7ee2a8", weight=600)
         self.end = buf.create_mark(None, buf.get_end_iter(), False)
         self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.scroll.set_min_content_height(170)
+        self.scroll.set_min_content_height(100)
         self.scroll.add(self.dialogue)
         self.panel = self.column(0, "card")
         self.panel.pack_start(self.scroll, True, True, 0)
@@ -333,7 +333,7 @@ class App(Gtk.Window):
     def toggle_transcript(self):
         self.panel.set_visible(not self.panel.get_visible())
         self.set_active(self.transcript_btn, self.panel.get_visible())
-        self.fit()
+        self.draw_strips()
 
     def open_folder(self):
         Gtk.show_uri_on_window(self, DATA.as_uri(), Gdk.CURRENT_TIME)
@@ -454,19 +454,25 @@ class App(Gtk.Window):
             call, body = "Note", note.strip()
         self.strips.pop(call, None)
         self.strips[call] = body
+        self.log("NOTE", f"{call} | {body}")
+        self.draw_strips()
+
+    def draw_strips(self):
+        count = 2 if self.panel.get_visible() else 4  # leave room for the transcript
         for old in self.notes.get_children():
             old.destroy()
-        for name, info in reversed(list(self.strips.items())[-4:]):
-            strip = self.column(1, "strip")
-            for css, text in (("call", name), ("alt", info)):
-                w = self.label(css)
-                w.set_text(text)
-                strip.pack_start(w, False, False, 0)
+        for name, info in reversed(list(self.strips.items())[-count:]):
+            call, words = self.label("call", wrap=False), self.label("alt")
+            call.set_text(name)
+            words.set_text(info)
+            words.set_max_width_chars(40)
+            strip = self.row(call, words, grow=words)
+            strip.set_spacing(12)
+            strip.get_style_context().add_class("strip")
             self.notes.pack_start(strip, False, False, 0)
             strip.show_all()
-        self.notes.show()
+        self.notes.set_visible(bool(self.strips))
         self.fit()
-        self.log("NOTE", f"{call} | {body}")
 
     # ---- actions ----
     def mark_said(self, text=None):
