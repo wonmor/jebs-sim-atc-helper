@@ -38,6 +38,13 @@ class Core(unittest.TestCase):
         self.assertEqual(r["NOTE"], ["KAL123 | taxi"])
         self.assertEqual(r["WARN"], [])
 
+    def test_echo(self):
+        from sim_atc_helper import is_echo
+        heard = [(100, "Korean Air 123 request taxi")]
+        self.assertTrue(is_echo("korean air 123, request taxi.", heard, 105))
+        self.assertFalse(is_echo("Korean Air 123 request taxi", heard, 200))
+        self.assertFalse(is_echo("Hold position, Asiana 751", heard, 105))
+
     def test_helpers(self):
         self.assertTrue(has_blanks("taxi via [taxi route]"))
         self.assertFalse(has_blanks("taxi via A"))

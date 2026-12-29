@@ -4,20 +4,23 @@ Last updated: 29 December 2026
 
 This policy covers Jeb's Sim ATC Helper, an open-source program that runs on your own computer.
 
-**In short:** the project has no servers, accounts, analytics or advertising, and its developers receive none of your data. Sound stays on your computer. Text, and screenshots if you switch them on, are sent to Anthropic through your own Claude Code account.
+**In short:** the project has no servers, accounts, analytics or advertising, and its developers receive none of your data. Sound, including your voice, stays on your computer. Text, and screenshots if you switch them on, are sent to Anthropic through your own Claude Code account.
 
 ## What is handled, and where it goes
 
 | Data | Used for | Where it goes | Saved on your computer? |
 |---|---|---|---|
 | Sound your computer plays | Turning speech into text | Stays on your computer | No, it is held in memory only |
-| Transcripts of calls | Suggestions and notes | Anthropic, through Claude Code | Yes, unless you use `--no-log` |
+| Your microphone, only when **My voice** is on | Turning your side into text | Stays on your computer | No, it is held in memory only |
+| Transcripts of both sides | Suggestions and notes | Anthropic, through Claude Code | Yes, unless you use `--no-log` |
 | Your position brief | Suggestions | Anthropic, through Claude Code | Yes |
 | What you mark or type as said, and calls you type | Readback checks and suggestions | Anthropic, through Claude Code | Yes, unless you use `--no-log` |
 | Notes you type with `note` | Your own notes | Stay on your computer | Yes, unless you use `--no-log` |
 | Picture of the Aurora window | Reading labels | Anthropic, only when **Screen** is on | No |
 
-The software does not use your microphone. It hears **everything** your computer plays while it is listening, so a call, video or voice chat could be transcribed and sent. Click **Pause** when you are not controlling.
+**My voice** is off until you switch it on, and your choice is remembered. While it is on, the microphone is heard the whole time the software is listening, not only during push-to-talk, so other people in the room could be transcribed and sent as text.
+
+The software also hears **everything** your computer plays while it is listening, so a call, video or voice chat could be transcribed and sent. Click **Pause** when you are not controlling.
 
 A screenshot shows whatever is in the window at that moment, which can include names, network IDs and chat messages. Screen capture is off until you switch it on, and your choice is remembered.
 
@@ -32,7 +35,7 @@ Transcripts can include other people's words, callsigns and names. You decide to
 
 ## Seeing and deleting your data
 
-- Notes and transcripts: `~/.local/share/jebs-sim-atc-helper/notes/`
+- Notes and transcripts: `~/.local/share/jebs-sim-atc-helper/`
 - Position brief and settings: `~/.config/jebs-sim-atc-helper/`
 - Speech model: `~/.cache/huggingface/`, which other programs may share
 

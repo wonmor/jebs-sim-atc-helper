@@ -2,10 +2,12 @@
 """Jeb's Sim ATC Helper: a small overlay that suggests phraseology for simulated ATC."""
 import argparse
 import datetime
+import difflib
 import os
 import queue
 import signal
 import threading
+import time
 from pathlib import Path
 
 os.environ["GDK_BACKEND"] = "x11"  # Wayland does not let apps keep themselves on top
@@ -23,6 +25,7 @@ from screen import grab  # noqa: E402
 CONFIG = Path(GLib.get_user_config_dir()) / "jebs-sim-atc-helper"
 DATA = Path(GLib.get_user_data_dir()) / "jebs-sim-atc-helper"
 BRIEF = CONFIG / "position.txt"
+MIC = CONFIG / "mic-on"  # exists when your own voice is transcribed too
 SCREEN = CONFIG / "screen-on"  # exists when screen capture is switched on
 TEMPLATE = """Position: (for example RKSI_GND, Incheon Ground)
 Runway in use:
@@ -49,17 +52,28 @@ CSS = b"""
 """
 
 
+
+def is_echo(text, recent, now, window=20):
+    """True if the microphone only picked up a pilot's call from the speakers."""
+    return any(now - t < window and
+               difflib.SequenceMatcher(None, text.lower(), old.lower()).ratio() > 0.65
+               for t, old in recent)
+
+
 class App(Gtk.Window):
     def __init__(self, args):
         super().__init__(title="Jeb's Sim ATC Helper")
         self.args = args
         self.jobs = queue.Queue()
         self.listener = None
+        self.mic = None
+        self.recent = []
         self.recognizer = None
         self.strips = {}
         self.current = ""
         CONFIG.mkdir(parents=True, exist_ok=True)
-        (DATA / "notes").mkdir(parents=True, exist_ok=True)
+        for d in ("notes", "transcripts"):
+            (DATA / d).mkdir(parents=True, exist_ok=True)
         self.brain = Brain(args.model, self.ui(self.show_partial), self.ui(self.show_done),
                            self.ui(self.show_error))
         self.brain.brief = BRIEF.read_text().strip() if BRIEF.exists() else ""
@@ -89,6 +103,7 @@ class App(Gtk.Window):
     def build(self):
         self.set_decorated(False)
         self.set_keep_above(True)
+        self.set_accept_focus(False)  # never steal typing or push-to-talk keys
         self.stick()
         self.set_default_size(480, -1)
         self.set_app_paintable(True)
@@ -139,14 +154,39 @@ class App(Gtk.Window):
         row.pack_start(self.button("Copy", "Copy the suggestion", self.copy), False, False, 0)
         self.entry = Gtk.Entry(placeholder_text="Type a call, or: said …, note …")
         self.entry.connect("activate", self.on_entry)
+        self.entry.connect("button-press-event", self.start_typing)
+        self.entry.connect("focus-out-event", self.stop_typing)
         row.pack_start(self.entry, True, True, 0)
         inner.pack_start(row, False, False, 0)
+
+        row = Gtk.Box(spacing=6)
+        self.mic_btn = self.button("", "Also transcribe your own voice from the microphone",
+                                   self.toggle_mic)
+        self.label_mic()
+        row.pack_start(self.mic_btn, False, False, 0)
+        row.pack_start(self.button("Transcript", "Show or hide the full dialogue",
+                                   self.toggle_transcript), False, False, 0)
+        row.pack_start(self.button("Open folder", "Saved transcripts and notes",
+                                   self.open_folder), False, False, 0)
+        inner.pack_start(row, False, False, 0)
+
+        self.dialogue = Gtk.TextView(editable=False, cursor_visible=False, can_focus=False,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        buf = self.dialogue.get_buffer()
+        buf.create_tag("time", foreground="#7d8894")
+        buf.create_tag("PILOT", foreground="#8cc8ff", weight=600)
+        buf.create_tag("YOU", foreground="#7ee2a8", weight=600)
+        self.end = buf.create_mark(None, buf.get_end_iter(), False)
+        self.panel = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.panel.set_min_content_height(200)
+        self.panel.add(self.dialogue)
+        inner.pack_start(self.panel, True, True, 0)
 
         self.notes = self.label("alt")
         inner.pack_start(self.notes, False, False, 0)
         self.connect("destroy", lambda *_: self.quit())
         self.show_all()
-        for w in (self.heard, self.alt, self.warn, self.notes):
+        for w in (self.heard, self.alt, self.warn, self.notes, self.panel):
             w.hide()
         area = Gdk.Display.get_default().get_monitor(0).get_workarea()
         self.move(area.x + area.width - 500, area.y + 20)
@@ -170,6 +210,56 @@ class App(Gtk.Window):
         ctx.remove_class("on" if not live else "dim")
         ctx.add_class("on" if live else "dim")
         self.status.set_text(text)
+
+    # ---- keyboard focus: only while typing in the box ----
+    def start_typing(self, entry, ev):
+        self.set_accept_focus(True)
+        self.present_with_time(ev.time)
+        entry.grab_focus()
+        return False
+
+    def stop_typing(self, *_):
+        self.set_accept_focus(False)
+        return False
+
+    # ---- dialogue ----
+    def label_mic(self):
+        self.mic_btn.set_label("My voice: on" if MIC.exists() else "My voice: off")
+
+    def toggle_mic(self):
+        if MIC.exists():
+            MIC.unlink()
+        else:
+            MIC.touch()
+        self.label_mic()
+        self.sync_mic()
+
+    def sync_mic(self):
+        """Run the microphone only while listening and switched on."""
+        want = bool(self.listener) and MIC.exists()
+        if want and not self.mic:
+            self.mic = Listener(self.args.mic, lambda c: self.jobs.put(("mic", c)),
+                                lambda _active: None, self.ui(self.show_error))
+            self.mic.start()
+        elif not want and self.mic:
+            self.mic.stop()
+            self.mic = None
+
+    def toggle_transcript(self):
+        self.panel.set_visible(not self.panel.get_visible())
+        self.fit()
+
+    def open_folder(self):
+        Gtk.show_uri_on_window(self, DATA.as_uri(), Gdk.CURRENT_TIME)
+
+    def add_line(self, who, text):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        buf = self.dialogue.get_buffer()
+        buf.insert_with_tags_by_name(buf.get_end_iter(), f"{now:%H:%M:%S}Z ", "time")
+        buf.insert_with_tags_by_name(buf.get_end_iter(), who + "  ", who)
+        buf.insert(buf.get_end_iter(), text + "\n")
+        self.dialogue.scroll_mark_onscreen(self.end)
+        self.save("transcripts", who, text)
 
     # ---- screen ----
     def label_screen(self):
@@ -195,6 +285,7 @@ class App(Gtk.Window):
         if self.listener:
             self.listener.stop()
             self.listener = None
+            self.sync_mic()
             self.listen_btn.set_label("Listen")
             self.set_status("Paused")
             return
@@ -204,6 +295,7 @@ class App(Gtk.Window):
         self.listener = Listener(self.args.source, lambda c: self.jobs.put(("clip", c)),
                                  self.ui(self.on_voice), self.ui(self.show_error))
         self.listener.start()
+        self.sync_mic()
 
     def on_voice(self, active):
         if self.listener and self.recognizer:
@@ -224,8 +316,14 @@ class App(Gtk.Window):
                 elif kind == "clip" and self.recognizer and self.listener:
                     text = self.recognizer.text(data)
                     if text:
+                        self.recent = self.recent[-5:] + [(time.monotonic(), text)]
                         self.ui(self.show_heard)(text)
                         self.ask(text)
+                elif kind == "mic" and self.recognizer and self.mic:
+                    text = self.recognizer.text(data)
+                    if text and not is_echo(text, self.recent, time.monotonic()):
+                        self.brain.said(text)
+                        self.ui(self.add_line)("YOU", text)
                 elif kind == "text":
                     self.ui(self.show_heard)(data)
                     self.ask(data, "PILOT CALL TYPED BY CONTROLLER")
@@ -239,7 +337,7 @@ class App(Gtk.Window):
         self.say.set_text("…")
         self.put(self.alt, "")
         self.put(self.warn, "")
-        self.log("PILOT", text)
+        self.add_line("PILOT", text)
 
     def show_partial(self, r):
         if r["SAY"]:
@@ -278,7 +376,7 @@ class App(Gtk.Window):
         if not text:
             return
         self.brain.said(text)
-        self.log("SAID", text)
+        self.add_line("YOU", text)
         self.set_status("Logged: " + text, live=bool(self.listener))
 
     def copy(self):
@@ -316,16 +414,21 @@ class App(Gtk.Window):
         d.destroy()
 
     def log(self, kind, text):
+        self.save("notes", kind, text)
+
+    def save(self, folder, kind, text):
         if self.args.no_log or not text:
             return
         now = datetime.datetime.now(datetime.timezone.utc)
-        path = DATA / "notes" / f"{now:%Y-%m-%d}.txt"
+        path = DATA / folder / f"{now:%Y-%m-%d}.txt"
         with open(os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "a") as f:
             f.write(f"{now:%H:%M:%S}Z {kind}: {text}\n")
 
     def quit(self):
         if self.listener:
             self.listener.stop()
+        if self.mic:
+            self.mic.stop()
         self.brain.close()
         Gtk.main_quit()
 
@@ -334,6 +437,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", default="@DEFAULT_MONITOR@",
                    help="PulseAudio source to listen to (default: what the speakers play)")
+    p.add_argument("--mic", default="@DEFAULT_SOURCE@", help="microphone for your own voice")
     p.add_argument("--speech", default="base.en",
                    help="Whisper model: base.en is fast, small.en is more accurate")
     p.add_argument("--model", default="sonnet", help="Claude model: sonnet, haiku or opus")

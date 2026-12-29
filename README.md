@@ -11,8 +11,9 @@ This is part of **Orchestr Aerospace**'s research into using AI to reduce contro
 - **Hears pilots.** Turns the sound your speakers play into text, on your own computer.
 - **Suggests a reply.** Shows ICAO phraseology in large text, sometimes with an alternative.
 - **Does not guess.** It is told to use `[runway]`-style blanks for anything it does not know. This helps, but is not a guarantee.
-- **Checks readbacks.** Press **I said this** after you speak, and it compares the pilot's readback with it.
-- **Keeps notes.** One short strip per callsign, saved to a text file.
+- **Writes down the whole dialogue (optional).** With **My voice: on**, it also transcribes you from your microphone. Click **Transcript** to see both sides with times in UTC.
+- **Checks readbacks.** It compares the pilot's readback with what you said.
+- **Keeps notes.** One short strip per callsign. Notes and transcripts are saved as text files; **Open folder** shows them.
 - **Sees Aurora (optional).** With **Screen: on**, it sends a picture of the Aurora window only, never your whole desktop.
 
 It never transmits, presses keys or controls Aurora. The overlay is an ordinary window, and it is not hidden from screen sharing or recording.
@@ -34,10 +35,12 @@ Then open **Jeb's Sim ATC Helper** from your app menu. The first start downloads
 
 1. Click **Brief** and fill in your position, runway, QNH, taxi routes and next frequency. This matters most for good suggestions.
 2. Control as usual. Suggestions appear a few seconds after a pilot stops talking.
-3. Click **I said this** if you used the suggestion. If you said something else, type `said Korean Air 123, hold position`.
+3. With **My voice** on, just speak. With it off, click **I said this** if you used the suggestion, or type `said Korean Air 123, hold position`.
 4. Type `note` and some text to add your own note, or type a pilot's call if it was misheard.
 
-It hears everything your computer plays, so pause music and videos. Use headphones.
+It hears everything your computer plays, so pause music and videos. Use headphones, or your microphone may pick up the pilots too.
+
+**My voice** listens to the microphone all the time, not only while you hold push-to-talk. Click **Pause** before talking to someone in the room.
 
 ### Screen capture
 
@@ -54,6 +57,7 @@ Aurora must run in X11 mode so that its window can be captured by itself:
 | `--speech small.en` | More accurate speech recognition, but slower |
 | `--model haiku` | Use a different Claude model (default: `sonnet`) |
 | `--source NAME` | Listen to another source (`pactl list short sources`) |
+| `--mic NAME` | Use another microphone for your voice |
 | `--window NAME` | Capture a different window (default: `Aurora`) |
 | `--no-log` | Do not save transcripts and notes |
 | `--no-listen` | Start paused |
@@ -67,7 +71,7 @@ The overlay uses [Google Sans](https://fonts.google.com/specimen/Google+Sans) if
 - Speech recognition struggles with accents, poor microphones and unusual callsigns.
 - It cannot tell a pilot from another controller except by what they say.
 - It uses your own Claude plan or API credit.
-- Your own voice is not recorded, so it only knows what you said if you tell it.
+- With **My voice** off, it only knows what you said if you tell it.
 
 ## Tests
 
