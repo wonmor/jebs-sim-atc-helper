@@ -3,10 +3,12 @@
 import argparse
 import datetime
 import difflib
+import gc
 import os
 import queue
 import re
 import signal
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -17,16 +19,19 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
+import numpy as np  # noqa: E402
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from audio import Listener  # noqa: E402
-from brain import Brain, has_blanks  # noqa: E402
+from audio import RATE, Listener  # noqa: E402
+from brain import Brain, has_blanks, split_call  # noqa: E402
+from network import Traffic  # noqa: E402
 from screen import grab  # noqa: E402
 
 CONFIG = Path(GLib.get_user_config_dir()) / "jebs-sim-atc-helper"
 DATA = Path(GLib.get_user_data_dir()) / "jebs-sim-atc-helper"
 BRIEF = CONFIG / "position.txt"
 MIC = CONFIG / "mic-on"  # exists when your own voice is transcribed too
+TRANSLATE = CONFIG / "translate-on"
 SCREEN = CONFIG / "screen-on"  # exists when screen capture is switched on
 TEMPLATE = """Position: (for example RKSI_GND, Incheon Ground)
 Runway in use:
@@ -70,6 +75,10 @@ CSS = b"""
 .root button.tile.active:hover { background: #bdd5fb; }
 .root button.tile.active label, .root button.tile.active image,
 .root button.tile.active .state { color: #062e6f; }
+.root button.play { background: transparent; padding: 2px 7px; }
+.root button.play label { font-size: 11px; color: #a8c7fa; }
+.root button.play:hover { background: rgba(168,199,250,0.16); }
+.root button.play:disabled { opacity: 0.25; }
 .root entry { background: #282a2c; color: #e3e3e3; border: 2px solid transparent;
   box-shadow: none; border-radius: 99px; padding: 6px 18px; font-size: 13px; }
 .root entry:focus { border-color: #a8c7fa; }
@@ -84,11 +93,27 @@ def is_echo(text, recent, now, window=20):
                for t, old in recent)
 
 
+class Line:
+    """One row of the transcript, with its sound kept in memory for replay."""
+
+    def __init__(self, who, text, clip=None):
+        self.who, self.raw, self.clip = who, text, clip
+        self.time = datetime.datetime.now(datetime.timezone.utc)
+        self.saved = False
+
+
 class App(Gtk.Window):
+    KEEP_SOUND = 30   # calls that can be replayed
+    KEEP_LINES = 200
+
     def __init__(self, args):
         super().__init__(title="Jeb's Sim ATC Helper")
         self.args = args
-        self.jobs = queue.Queue()
+        self.jobs = queue.Queue()      # sound waiting to become text
+        self.calls = queue.Queue()     # text waiting for Claude
+        self.lines = []
+        self.player = None
+        self.sent_traffic = None
         self.listener = None
         self.mic = None
         self.recent = []
@@ -101,8 +126,10 @@ class App(Gtk.Window):
         self.brain = Brain(args.model, self.ui(self.show_partial), self.ui(self.show_done),
                            self.ui(self.show_error))
         self.brain.brief = BRIEF.read_text().strip() if BRIEF.exists() else ""
+        self.traffic = Traffic(self.brain.brief)
         self.build()
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.thinker, daemon=True).start()
         if not args.no_listen:
             self.toggle_listen()
 
@@ -233,26 +260,22 @@ class App(Gtk.Window):
         self.screen_btn = self.tile("video-display-symbolic", "Screen",
                                     "Send a picture of the Aurora window with each call",
                                     self.toggle_screen)
-        self.transcript_btn = self.tile("view-list-symbolic", "Transcript",
-                                        "Show or hide the full dialogue", self.toggle_transcript)
+        self.translate_btn = self.tile("preferences-desktop-locale-symbolic", "Translate",
+                                       "Understand other languages and show them in English",
+                                       self.toggle_translate)
         self.label_mic()
         self.label_screen()
-        self.set_active(self.transcript_btn, False)
+        self.set_active(self.translate_btn, TRANSLATE.exists())
         tiles = Gtk.Box(spacing=8, homogeneous=True)
-        for t in (self.mic_btn, self.screen_btn, self.transcript_btn):
+        for t in (self.mic_btn, self.screen_btn, self.translate_btn):
             tiles.pack_start(t, True, True, 0)
         inner.pack_start(tiles, False, False, 0)
 
-        self.dialogue = Gtk.TextView(editable=False, cursor_visible=False, can_focus=False,
-                                     wrap_mode=Gtk.WrapMode.WORD_CHAR, pixels_below_lines=5)
-        buf = self.dialogue.get_buffer()
-        buf.create_tag("time", foreground="#7d8894", scale=0.85)
-        buf.create_tag("PILOT", foreground="#8cc8ff", weight=600)
-        buf.create_tag("YOU", foreground="#7ee2a8", weight=600)
-        self.end = buf.create_mark(None, buf.get_end_iter(), False)
+        self.dialogue = self.column(4)
         self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.scroll.set_min_content_height(100)
+        self.scroll.set_min_content_height(150)
         self.scroll.add(self.dialogue)
+        self.dialogue.connect("size-allocate", self.follow)
         self.panel = self.column(0, "card")
         self.panel.pack_start(self.scroll, True, True, 0)
         folder = self.button("Open folder", "Saved transcripts and notes", self.open_folder)
@@ -265,7 +288,7 @@ class App(Gtk.Window):
 
         self.connect("destroy", lambda *_: self.quit())
         self.show_all()
-        for w in (self.heard, self.alt, self.warn, self.notes, self.panel, self.actions):
+        for w in (self.heard, self.alt, self.warn, self.notes, self.actions):
             w.hide()
         area = Gdk.Display.get_default().get_monitor(0).get_workarea()
         self.move(area.x + area.width - 500, area.y + 20)
@@ -330,22 +353,101 @@ class App(Gtk.Window):
             self.mic.stop()
             self.mic = None
 
-    def toggle_transcript(self):
-        self.panel.set_visible(not self.panel.get_visible())
-        self.set_active(self.transcript_btn, self.panel.get_visible())
-        self.draw_strips()
+    def toggle_translate(self):
+        if TRANSLATE.exists():
+            TRANSLATE.unlink()
+        else:
+            TRANSLATE.touch()
+        self.set_active(self.translate_btn, TRANSLATE.exists())
+        if self.listener:
+            self.set_status("Changing speech model\u2026")
+            self.jobs.put(("load", None))
 
     def open_folder(self):
         Gtk.show_uri_on_window(self, DATA.as_uri(), Gdk.CURRENT_TIME)
 
-    def add_line(self, who, text):
-        now = datetime.datetime.now(datetime.timezone.utc)
-        buf = self.dialogue.get_buffer()
-        buf.insert_with_tags_by_name(buf.get_end_iter(), f"{now:%H:%M:%S}Z ", "time")
-        buf.insert_with_tags_by_name(buf.get_end_iter(), who + "  ", who)
-        buf.insert(buf.get_end_iter(), text + "\n")
-        self.dialogue.scroll_mark_onscreen(self.end)
-        self.save("transcripts", who, text)
+    def add_line(self, line):
+        """Show a call straight away; Claude's cleaned-up version replaces it shortly after."""
+        line.play = self.button("\u25b6", "Play this call again", lambda: self.replay(line), "play")
+        line.play.set_sensitive(line.clip is not None)
+        line.play.set_valign(Gtk.Align.START)
+        line.head, line.body, line.orig = (self.label(c) for c in ("tiny", "alt", "tiny"))
+        for w in (line.head, line.body, line.orig):
+            w.set_max_width_chars(44)
+        words = self.column(1)
+        for w in (line.head, line.body, line.orig):
+            words.pack_start(w, False, False, 0)
+        line.row = Gtk.Box(spacing=8)
+        line.row.pack_start(line.play, False, False, 0)
+        line.row.pack_start(words, True, True, 0)
+        self.dialogue.pack_start(line.row, False, False, 0)
+        line.row.show_all()
+        line.orig.hide()
+        self.set_line(line, line.who, "English", line.raw)
+        self.lines.append(line)
+        for old in self.lines[:-self.KEEP_SOUND]:
+            old.clip = None
+            old.play.set_sensitive(False)
+        for old in self.lines[:-self.KEEP_LINES]:
+            old.row.destroy()
+        self.lines = self.lines[-self.KEEP_LINES:]
+        if line.who == "YOU":
+            self.save_line(line, line.raw)
+
+    def set_line(self, line, who, language, text):
+        colour = {"PILOT": "#a8c7fa", "ATC": "#fdd663", "YOU": "#7ee2a8"}[who]
+        spoken = "" if language.lower() == "english" else f"  {GLib.markup_escape_text(language)}"
+        line.head.set_markup(f'<span foreground="{colour}" weight="bold">{who}</span>'
+                             f"  {line.time:%H:%M:%S}Z{spoken}")
+        line.body.set_text(text)
+        foreign = bool(spoken) and text.strip().lower() != line.raw.strip().lower()
+        line.orig.set_text(line.raw if foreign else "")
+        line.orig.set_visible(foreign)
+        line.who = who
+
+    def save_line(self, line, text):
+        if line.saved:
+            return
+        line.saved = True
+        same = text.strip().lower() == line.raw.strip().lower()
+        self.save("transcripts", line.who, text if same else f"{text}  [heard: {line.raw}]", line.time)
+
+    def follow(self, *_):
+        """Keep the newest call in view, unless you scrolled up to read."""
+        adj = self.scroll.get_vadjustment()
+        end = adj.get_upper() - adj.get_page_size()
+        if getattr(self, "last_end", 0) - adj.get_value() < 30:
+            GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
+        self.last_end = end
+
+    def replay(self, line):
+        """Play a call again. A second press stops it."""
+        if self.player and self.player.poll() is None:
+            self.player.terminate()
+            if self.playing is line:
+                return
+        if line.clip is None:
+            return
+        self.playing = line
+        threading.Thread(target=self.play, args=(line,), daemon=True).start()
+
+    def play(self, line):
+        listener = self.listener
+        try:
+            player = self.player = subprocess.Popen(
+                ["pacat", "--playback", "--format=s16le", f"--rate={RATE}", "--channels=1",
+                 "--client-name=Jebs Sim ATC Helper replay"], stdin=subprocess.PIPE)
+            if listener:
+                listener.muted = True  # do not transcribe our own replay
+            self.ui(line.play.set_label)("\u25a0")
+            player.communicate(line.clip)
+        except (OSError, ValueError) as e:
+            self.ui(self.show_error)(f"Cannot play sound: {e}")
+        finally:
+            if listener:
+                time.sleep(0.3)
+                listener.muted = False
+            self.ui(line.play.set_label)("\u25b6")
 
     # ---- screen ----
     def label_screen(self):
@@ -358,13 +460,22 @@ class App(Gtk.Window):
             SCREEN.touch()
         self.label_screen()
 
-    def ask(self, text, *kind):
+    def ask(self, lines, kind):
         image = None
         if SCREEN.exists():
             image = grab(self.args.window)
             if not image:
                 self.ui(self.set_status)(f"Screen on, but no {self.args.window} window found")
-        self.brain.ask(text, *kind, image=image)
+        self.traffic.refresh()
+        context = "TRANSLATE: on" if TRANSLATE.exists() else "TRANSLATE: off"
+        near = self.traffic.lines[:20]
+        if near and (near != self.sent_traffic or self.brain.fresh()):
+            self.sent_traffic = near
+            context += f"\nTRAFFIC NEARBY {self.traffic.station} (live IVAO data):\n" + "\n".join(near)
+        self.brain.on_partial = self.ui(lambda r: self.show_partial(r, lines))
+        self.brain.on_done = self.ui(lambda r: self.show_done(r, lines))
+        self.brain.ask([x.raw for x in lines], kind, image=image, context=context)
+        self.ui(lambda: [self.save_line(x, x.body.get_text()) for x in lines])()
 
     # ---- listening ----
     def toggle_listen(self):
@@ -372,6 +483,7 @@ class App(Gtk.Window):
             self.listener.stop()
             self.listener = None
             self.sync_mic()
+            self.jobs.put(("unload", None))
             self.listen_btn.set_label("Listen")
             self.set_status("Paused")
             return
@@ -379,7 +491,8 @@ class App(Gtk.Window):
         self.set_status("Loading speech recognition…")
         self.jobs.put(("load", None))
         self.listener = Listener(self.args.source, lambda c: self.jobs.put(("clip", c)),
-                                 self.ui(self.on_voice), self.ui(self.show_error))
+                                 self.ui(self.on_voice), self.ui(self.show_error),
+                                 app=self.args.app)
         self.listener.start()
         self.sync_mic()
 
@@ -389,49 +502,81 @@ class App(Gtk.Window):
 
     # ---- background work ----
     def worker(self):
+        """Sound to text. Kept apart from Claude, so a busy frequency never falls behind."""
+        loaded = None
         while True:
             kind, data = self.jobs.get()
             try:
                 if kind == "load":
-                    if not self.recognizer:
+                    want = self.args.speech or ("small" if TRANSLATE.exists() else "base.en")
+                    if want != loaded:
+                        self.recognizer = loaded = None  # free the old model first
+                        gc.collect()
                         from stt import Recognizer
-                        self.recognizer = Recognizer(self.args.speech)
-                        self.recognizer.extra = " ".join(self.brain.brief.split())[:250]
+                        self.recognizer, loaded = Recognizer(want), want
                     self.brain.warm()
                     self.ui(self.on_voice)(False)
-                elif kind == "clip" and self.recognizer and self.listener:
+                elif kind == "unload" and not self.listener:
+                    self.recognizer = loaded = None  # paused: give the memory back
+                    gc.collect()
+                elif kind in ("clip", "mic") and self.recognizer and self.listener:
                     text = self.recognizer.text(data)
-                    if text:
+                    if not text:
+                        continue
+                    sound = (np.clip(data, -1, 1) * 32767).astype("<i2").tobytes()
+                    if kind == "clip":
                         self.recent = self.recent[-5:] + [(time.monotonic(), text)]
-                        self.ui(self.show_heard)(text)
-                        self.ask(text)
-                elif kind == "mic" and self.recognizer and self.mic:
-                    text = self.recognizer.text(data)
-                    if text and not is_echo(text, self.recent, time.monotonic()):
+                        line = Line("PILOT", text, sound)
+                        self.ui(self.show_heard)(line)
+                        self.calls.put((line, "PILOT AUDIO"))
+                    elif self.mic and not is_echo(text, self.recent, time.monotonic()):
                         self.brain.said(text)
-                        self.ui(self.add_line)("YOU", text)
-                elif kind == "text":
-                    self.ui(self.show_heard)(data)
-                    self.ask(data, "PILOT CALL TYPED BY CONTROLLER")
+                        self.ui(self.add_line)(Line("YOU", text, sound))
             except Exception as e:  # keep the overlay alive whatever happens
                 self.ui(self.show_error)(f"{type(e).__name__}: {e}")
 
+    def thinker(self):
+        """Text to suggestions. Calls that pile up are sent to Claude together."""
+        while True:
+            line, kind = self.calls.get()
+            batch, later = [line], None
+            while kind == "PILOT AUDIO" and len(batch) < 5:
+                try:
+                    more, other = self.calls.get_nowait()
+                except queue.Empty:
+                    break
+                if other != kind:
+                    later = (more, other)
+                    break
+                batch.append(more)
+            for group in ((batch, kind), ([later[0]], later[1]) if later else None):
+                if group:
+                    try:
+                        self.ask(*group)
+                    except Exception as e:
+                        self.ui(self.show_error)(f"{type(e).__name__}: {e}")
+
     # ---- results ----
-    def show_heard(self, text):
-        self.put(self.heard, "Heard: " + text)
+    def show_heard(self, line):
+        self.put(self.heard, "Heard: " + line.raw)
         self.current = ""
-        self.set_say("…")
+        self.set_say("\u2026")
         self.actions.hide()
         self.put(self.alt, "")
         self.put(self.warn, "")
-        self.add_line("PILOT", text)
+        self.add_line(line)
 
-    def show_partial(self, r):
+    def show_partial(self, r, lines):
+        done = r["CALL"] if r["SAY"] else r["CALL"][:-1]  # the last one may still be arriving
+        for line, call in zip(lines, done):
+            self.set_line(line, *split_call(call))
+        if done and lines[-1] is (self.lines or [None])[-1]:
+            self.put(self.heard, "Heard: " + split_call(done[-1])[2])
         if r["SAY"]:
             self.set_say("No reply needed" if r["SAY"][0] == "-" else r["SAY"][0])
 
-    def show_done(self, r):
-        self.show_partial(r)
+    def show_done(self, r, lines):
+        self.show_partial(r, lines)
         self.current = r["SAY"][0] if r["SAY"] and r["SAY"][0] != "-" else ""
         self.actions.set_visible(bool(self.current))
         if not r["SAY"]:
@@ -480,7 +625,7 @@ class App(Gtk.Window):
         if not text:
             return
         self.brain.said(text)
-        self.add_line("YOU", text)
+        self.add_line(Line("YOU", text))
         self.set_status("Logged: " + text, live=bool(self.listener))
 
     def copy(self):
@@ -496,7 +641,9 @@ class App(Gtk.Window):
         elif low.startswith("note "):
             self.add_note(text[5:].strip())
         elif text:
-            self.jobs.put(("text", text))
+            line = Line("PILOT", text)
+            self.show_heard(line)
+            self.calls.put((line, "PILOT CALL TYPED BY CONTROLLER"))
 
     def edit_brief(self):
         d = Gtk.Dialog(title="Position brief", transient_for=self, modal=True)
@@ -512,18 +659,17 @@ class App(Gtk.Window):
             b = view.get_buffer()
             text = b.get_text(b.get_start_iter(), b.get_end_iter(), False)
             BRIEF.write_text(text)
-            if self.recognizer:
-                self.recognizer.extra = " ".join(text.split())[:250]
+            self.traffic = Traffic(text)
             threading.Thread(target=self.brain.set_brief, args=(text,), daemon=True).start()
         d.destroy()
 
     def log(self, kind, text):
         self.save("notes", kind, text)
 
-    def save(self, folder, kind, text):
+    def save(self, folder, kind, text, when=None):
         if self.args.no_log or not text:
             return
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = when or datetime.datetime.now(datetime.timezone.utc)
         path = DATA / folder / f"{now:%Y-%m-%d}.txt"
         with open(os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "a") as f:
             f.write(f"{now:%H:%M:%S}Z {kind}: {text}\n")
@@ -533,6 +679,8 @@ class App(Gtk.Window):
             self.listener.stop()
         if self.mic:
             self.mic.stop()
+        if self.player and self.player.poll() is None:
+            self.player.terminate()
         self.brain.close()
         Gtk.main_quit()
 
@@ -540,10 +688,10 @@ class App(Gtk.Window):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", default="@DEFAULT_MONITOR@",
-                   help="PulseAudio source to listen to (default: what the speakers play)")
+                   help="what to listen to when the app is not playing (default: the speakers)")
+    p.add_argument("--app", default="aurora", help="listen only to this app's sound; use '' for all sound")
     p.add_argument("--mic", default="@DEFAULT_SOURCE@", help="microphone for your own voice")
-    p.add_argument("--speech", default="base.en",
-                   help="Whisper model: base.en is fast, small.en is more accurate")
+    p.add_argument("--speech", help="Whisper model (default: base.en, or small with Translate on)")
     p.add_argument("--model", default="sonnet", help="Claude model: sonnet, haiku or opus")
     p.add_argument("--window", default="Aurora", help="window to capture when Screen is on")
     p.add_argument("--no-listen", action="store_true", help="start paused")

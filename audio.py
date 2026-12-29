@@ -1,6 +1,8 @@
-"""Capture what the speakers are playing and cut it into radio transmissions."""
+"""Capture radio sound and cut it into transmissions."""
+import json
 import subprocess
 import threading
+import time
 
 import numpy as np
 
@@ -11,7 +13,7 @@ FRAME = 480  # 30 ms
 class Segmenter:
     """Energy-based voice detection with an adaptive noise floor."""
 
-    def __init__(self, hang=0.6, min_speech=0.45, max_len=25.0):
+    def __init__(self, hang=0.4, min_speech=0.45, max_len=25.0):
         self.hang = int(hang * RATE / FRAME)
         self.min_speech = int(min_speech * RATE / FRAME)
         self.max_len = int(max_len * RATE / FRAME)
@@ -54,37 +56,69 @@ class Segmenter:
         return None
 
 
+def app_stream(name):
+    """Return the index of an app's playback stream, so only that app is heard."""
+    try:
+        out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"], capture_output=True,
+                             text=True, timeout=3).stdout
+        for s in json.loads(out or "[]"):
+            p = s.get("properties", {})
+            if any(name.lower() in p.get(k, "").lower()
+                   for k in ("application.process.binary", "application.name")):
+                return s["index"]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 class Listener(threading.Thread):
-    def __init__(self, source, on_clip, on_state, on_error):
+    """Records an app's sound, or a source such as the speakers or a microphone."""
+
+    def __init__(self, source, on_clip, on_state, on_error, app=None):
         super().__init__(daemon=True)
-        self.source, self.on_clip = source, on_clip
-        self.on_state, self.on_error = on_state, on_error
+        self.source, self.app = source, app
+        self.on_clip, self.on_state, self.on_error = on_clip, on_state, on_error
         self.stopping = False
+        self.muted = False  # set while a replay is playing
         self.proc = None
 
     def run(self):
-        try:
-            self.proc = subprocess.Popen(
-                ["parec", f"--device={self.source}", "--format=s16le", f"--rate={RATE}",
-                 "--channels=1", "--latency-msec=60", "--client-name=Jebs Sim ATC Helper"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError as e:
-            self.on_error(f"Cannot start audio capture: {e}")
-            return
-        seg, was = Segmenter(), False
+        while not self.stopping:
+            stream = app_stream(self.app) if self.app else None
+            target = f"--device={self.source}" if stream is None else f"--monitor-stream={stream}"
+            began = time.monotonic()
+            try:
+                self.proc = subprocess.Popen(
+                    ["parec", target, "--format=s16le", f"--rate={RATE}", "--channels=1",
+                     "--latency-msec=60", "--client-name=Jebs Sim ATC Helper"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                self.on_error(f"Cannot start audio capture: {e}")
+                return
+            self._read(waiting=bool(self.app) and stream is None, from_app=stream is not None)
+            self.proc.terminate()
+            self.proc.wait()
+            if not self.stopping and time.monotonic() - began < 2:
+                time.sleep(2)  # the source is missing: try again without spinning
+
+    def _read(self, waiting, from_app):
+        seg, was, frames = Segmenter(), False, 0
         while not self.stopping:
             raw = self.proc.stdout.read(FRAME * 2)
             if len(raw) < FRAME * 2:
-                break
-            clip = seg.feed(np.frombuffer(raw, "<i2").astype(np.float32) / 32768)
+                return
+            frame = np.frombuffer(raw, "<i2").astype(np.float32) / 32768
+            if self.muted and not from_app:
+                frame = np.zeros_like(frame)
+            clip = seg.feed(frame)
             if seg.active != was:
                 was = seg.active
                 self.on_state(was)
             if clip is not None:
                 self.on_clip(clip)
-        if not self.stopping:
-            err = self.proc.stderr.read().decode(errors="replace").strip()
-            self.on_error(f"Audio capture stopped. {err}")
+            frames += 1
+            if waiting and not seg.active and frames % 170 == 0 and app_stream(self.app) is not None:
+                return  # the app has started playing: switch to it
 
     def stop(self):
         self.stopping = True
